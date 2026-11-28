@@ -30,8 +30,8 @@ startup and fills in omitted fields with their defaults.
 | `reuse_guard_stddev_multiplier` | `2` | At least `0` | Standard deviation multiplier for the reuse guard |
 
 All values must be finite JSON numbers. When `session_idle_prior_s` is omitted,
-the engine uses `QUOTASERVE_SESSION_IDLE_TTL_S` if set. The replay runner accepts
-the same fields in the `quotaserve` object in its `--config` JSON file.
+the engine uses `QUOTASERVE_SESSION_IDLE_TTL_S` if set. The replay runner reads
+the same fields from the `quotaserve` mapping in its `--config` YAML file.
 `GET /kv_cache_policy` reports the resolved settings used by the engine.
 
 ## Session demand
@@ -112,8 +112,10 @@ path. The ablations change one setting each.
 | `quotaserve_active_only` | Excluded | Enabled |
 | `quotaserve_no_reuse` | Included | Disabled |
 
-The KSC archives record the original names containing `no_retired`. Use vLLM
-commit `540d9ada3` for the earlier runs with retired-block priority.
+The original KSC measurements used policy names containing `no_retired`. The
+research repository lists those measurements under the current policy names.
+See vLLM commit `540d9ada3` for the earlier implementation with retired-block
+priority.
 
 ## Baseline policies
 
@@ -147,8 +149,9 @@ and candidate metadata.
 ## Validation and GPU replay
 
 With `VLLM_SERVER_DEV_MODE=1`, `GET /kv_cache_policy` reports the cache
-policy selected by the running engine and its effective settings. The replay
-runner records this response in each new experiment manifest.
+policy selected by the running engine and its effective settings. When the
+experiment completes, the replay runner saves the response for each policy run
+in `run_metrics.jsonl`.
 
 ```bash
 .venv/bin/python -m pytest tests/v1/core/test_quota_serve.py \
@@ -162,11 +165,12 @@ Set `UNICACHE_REFERENCE_DIR` to that directory when you run the test command.
 The parity test runs the upstream methods and compares victims, weights, and
 hit histories over a deterministic event sequence.
 
-The sibling research repository contains
-`002_serving_experiments/runner.py`. Its GPU configuration uses
-Llama-3.2-3B-Instruct on an A10G, fixed KV memory, and a 64-request execution
-limit. The saved input has 60 Chat sessions and 120 Agent sessions, each with
-10 original turns. Chat waits 20 seconds and Agent waits 1 second after each
-response. Both reuse original contexts and generate the original response's
-token length. See that directory's README and `results/gpu_comparison.md` for
-conditions, raw measurements, repeat counts, and limitations.
+In the sibling QuotaServe repository, `002_serving_experiments/scripts/runner.py`
+handles shared replay. The A10G plan in `002_serving_experiments/configs/a10g_vllm.yaml`
+uses Llama-3.2-3B-Instruct, fixed KV memory, and a 64-request execution limit.
+The saved input includes 60 Chat sessions and 120 Agent sessions with 10 turns
+each. Chat waits 20 seconds after each response and Agent waits 1 second.
+Requests reuse the original contexts and generate the original response lengths.
+
+See `003_baseline_comparison/README.md` and `004_ablation_study/README.md` for
+the GPU commands, saved measurements, and steps to regenerate the reports.

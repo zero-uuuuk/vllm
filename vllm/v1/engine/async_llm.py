@@ -889,6 +889,9 @@ class AsyncLLM(EngineClient):
         await self.renderer.clear_mm_cache_async()
         await self.engine_core.reset_mm_cache_async()
 
+    async def get_eviction_policy_config(self) -> dict[str, Any]:
+        return await self.engine_core.get_eviction_policy_config_async()
+
     async def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False
     ) -> bool:

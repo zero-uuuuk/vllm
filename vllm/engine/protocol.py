@@ -146,6 +146,10 @@ class EngineClient(ABC):
         """Reset the prefix cache and optionally any configured connector cache"""
         ...
 
+    async def get_eviction_policy_config(self) -> dict[str, Any]:
+        """Return the cache eviction settings applied by the engine."""
+        raise NotImplementedError
+
     @abstractmethod
     async def sleep(self, level: int = 1, mode: "PauseMode" = "abort") -> None:
         """Sleep the engine"""

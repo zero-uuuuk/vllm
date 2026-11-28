@@ -599,6 +599,9 @@ class EngineCore:
 
         self.model_executor.reset_mm_cache()
 
+    def get_eviction_policy_config(self) -> dict[str, Any]:
+        return self.scheduler.get_eviction_policy_config()
+
     def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False
     ) -> bool:

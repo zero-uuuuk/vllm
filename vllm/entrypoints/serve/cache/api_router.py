@@ -18,6 +18,12 @@ def engine_client(request: Request) -> EngineClient:
     return request.app.state.engine_client
 
 
+@router.get("/kv_cache_policy")
+async def get_kv_cache_policy(raw_request: Request):
+    """Report the eviction settings of the running engine."""
+    return await engine_client(raw_request).get_eviction_policy_config()
+
+
 @router.post("/reset_prefix_cache")
 async def reset_prefix_cache(
     raw_request: Request,

@@ -15,15 +15,18 @@ import math
 import time
 import weakref
 from collections import OrderedDict, deque
-from collections.abc import Callable
-from typing import TYPE_CHECKING
+from collections.abc import Callable, Iterable
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from vllm.v1.core.kv_cache_utils import FreeKVCacheBlockQueue, KVCacheBlock
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
     from vllm.v1.request import Request
 
 UPSTREAM_REVISION = "bc51340e3d8a623ecdfc6372ed8b64ec978f1b15"
 TASK_CONFIG = {"chat": (4.77, 1.279), "agent": (1.81, 1.092)}
+_HIT_HISTORY_LENGTH = 500
+_OTHER_QUEUE_DECAY = 0.95
+_WEIGHT_UPDATE_INTERVAL = 10
 
 
 class UniCacheAdapter:
@@ -34,31 +37,34 @@ class UniCacheAdapter:
     seam. on_request_scheduled records each request once, including zero hits.
     """
 
-    tracks_sessions = False
-
     def __init__(
         self,
         blocks: list[KVCacheBlock],
-        free_block_queue: FreeKVCacheBlockQueue,
         *,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.blocks = blocks
-        self.free_block_queue = free_block_queue
         self.clock = clock
-        self.on_reset()
+        self.on_reset(b for b in blocks if not b.is_null)
 
-    def on_reset(self) -> None:
-        self.uncached = OrderedDict(
-            (b.block_id, b) for b in self.free_block_queue.get_all_free_blocks()
-        )
+    def get_settings(self) -> dict[str, Any]:
+        return {
+            "upstream_revision": UPSTREAM_REVISION,
+            "cdf": {app: list(params) for app, params in TASK_CONFIG.items()},
+            "hit_history": _HIT_HISTORY_LENGTH,
+            "other_queue_decay": _OTHER_QUEUE_DECAY,
+            "weight_update_interval": _WEIGHT_UPDATE_INTERVAL,
+        }
+
+    def on_reset(self, free_blocks: Iterable[KVCacheBlock]) -> None:
+        self.uncached = OrderedDict((b.block_id, b) for b in free_blocks)
         self.metadata: dict[int, tuple[str, int]] = {}
         self.candidates: dict[int, tuple[float, int, int, bytes]] = {}
         self.queues: dict[str, list[tuple[float, int, int, bytes]]] = {
             app: [] for app in TASK_CONFIG
         }
         self.hit_history: dict[str, deque[float]] = {
-            app: deque(maxlen=500) for app in TASK_CONFIG
+            app: deque(maxlen=_HIT_HISTORY_LENGTH) for app in TASK_CONFIG
         }
         self.weights = {app: 1.0 for app in TASK_CONFIG}
         self.seen_requests: weakref.WeakSet[Request] = weakref.WeakSet()
@@ -87,7 +93,7 @@ class UniCacheAdapter:
         self.hit_history[app].append(float(hit_tokens))
         for other, history in self.hit_history.items():
             if other != app:
-                decayed = [value * 0.95 for value in history]
+                decayed = [value * _OTHER_QUEUE_DECAY for value in history]
                 history.clear()
                 history.extend(decayed)
 
@@ -116,15 +122,6 @@ class UniCacheAdapter:
         self.metadata.pop(block.block_id, None)
 
     def on_allocate(self, block: KVCacheBlock, app: str | None) -> None:
-        pass
-
-    def on_request_start(self, app, session, prompt_blocks=0) -> None:
-        pass
-
-    def on_request_finish(self, app, session) -> None:
-        pass
-
-    def observe_demand(self, app, num_blocks, session=None, blocks=None) -> None:
         pass
 
     def _update_weights(self) -> None:
@@ -163,7 +160,7 @@ class UniCacheAdapter:
         cdf = 0.5 * (1 + math.erf((math.log(elapsed) - mu) / (sigma * math.sqrt(2))))
         return self.weights[app] * (1 - cdf)
 
-    def take_free_block(self, application_id=None):
+    def select_free_block(self, application_id, oldest_free_block):
         if self.uncached:
             _, block = self.uncached.popitem(last=False)
             reason = None
@@ -177,7 +174,10 @@ class UniCacheAdapter:
                         break
             if not heads:
                 raise RuntimeError("UniCache candidates and free queue disagree")
-            if self.step % 10 == 0 and self.step != self.last_update_step:
+            if (
+                self.step % _WEIGHT_UPDATE_INTERVAL == 0
+                and self.step != self.last_update_step
+            ):
                 self._update_weights()
                 self.last_update_step = self.step
             chosen = None
@@ -200,5 +200,4 @@ class UniCacheAdapter:
                     heapq.heappush(self.queues[app], head)
             reason = "unicache"
         assert block.ref_cnt == 0 and not block.is_null
-        self.free_block_queue.remove(block)
         return block, reason

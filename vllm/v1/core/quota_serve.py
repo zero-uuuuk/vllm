@@ -9,15 +9,80 @@ import math
 import os
 import time
 from collections import Counter, OrderedDict
-from typing import TYPE_CHECKING
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass, fields
+from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
 if TYPE_CHECKING:
-    from vllm.v1.core.kv_cache_utils import FreeKVCacheBlockQueue, KVCacheBlock
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
     from vllm.v1.request import Request
+
+
+@dataclass(frozen=True, slots=True)
+class _QuotaServeTuning:
+    session_idle_prior_s: float = 60.0
+    min_idle_timeout_s: float = 5.0
+    idle_timeout_gap_multiplier: float = 3.0
+    reuse_guard_stddev_multiplier: float = 2.0
+    ewma_alpha: float = 0.2
+
+    @classmethod
+    def from_env(cls) -> _QuotaServeTuning:
+        try:
+            overrides = json.loads(os.getenv("QUOTASERVE_CONFIG", "{}"))
+        except ValueError as exc:
+            raise ValueError("QUOTASERVE_CONFIG must be a JSON object") from exc
+        if not isinstance(overrides, dict):
+            raise ValueError("QUOTASERVE_CONFIG must be a JSON object")
+
+        unknown = overrides.keys() - {field.name for field in fields(cls)}
+        if unknown:
+            raise ValueError(
+                f"Unknown QUOTASERVE_CONFIG fields: {', '.join(sorted(unknown))}"
+            )
+
+        values: dict[str, float] = {}
+        for name, value in overrides.items():
+            if type(value) not in (int, float):
+                raise ValueError(f"QUOTASERVE_CONFIG {name} must be a finite number")
+            try:
+                number = float(value)
+            except OverflowError as exc:
+                raise ValueError(
+                    f"QUOTASERVE_CONFIG {name} must be a finite number"
+                ) from exc
+            if not math.isfinite(number):
+                raise ValueError(f"QUOTASERVE_CONFIG {name} must be a finite number")
+            values[name] = number
+
+        legacy_ttl = os.getenv("QUOTASERVE_SESSION_IDLE_TTL_S")
+        if "session_idle_prior_s" not in values and legacy_ttl is not None:
+            try:
+                ttl = float(legacy_ttl)
+            except ValueError as exc:
+                raise ValueError(
+                    "QUOTASERVE_SESSION_IDLE_TTL_S must be finite and positive"
+                ) from exc
+            if not math.isfinite(ttl) or ttl <= 0:
+                raise ValueError(
+                    "QUOTASERVE_SESSION_IDLE_TTL_S must be finite and positive"
+                )
+            values["session_idle_prior_s"] = ttl
+
+        config = cls(**values)
+        if not 0 < config.ewma_alpha <= 1:
+            raise ValueError("QUOTASERVE_CONFIG ewma_alpha must be in (0, 1]")
+        for name in ("session_idle_prior_s", "min_idle_timeout_s"):
+            if getattr(config, name) <= 0:
+                raise ValueError(f"QUOTASERVE_CONFIG {name} must be positive")
+        for name in ("idle_timeout_gap_multiplier", "reuse_guard_stddev_multiplier"):
+            if getattr(config, name) < 0:
+                raise ValueError(f"QUOTASERVE_CONFIG {name} must be non-negative")
+        return config
 
 
 class QuotaServeAdapter:
@@ -27,35 +92,15 @@ class QuotaServeAdapter:
     be victims. Mean demand persists across think time; cache reset clears it.
     """
 
-    tracks_sessions = True
-
-    def on_request_scheduled(self, request: Request, hit_tokens: int) -> None:
-        pass
-
     def __init__(
         self,
         blocks: list[KVCacheBlock],
-        free_block_queue: FreeKVCacheBlockQueue,
         *,
-        ablation: str | None = None,
+        active_only: bool = False,
+        reuse_guard: bool = True,
     ) -> None:
-        if ablation not in (
-            None,
-            "active_only",
-            "no_retired",
-            "no_reuse",
-            "no_retired_active_only",
-            "no_retired_no_reuse",
-        ):
-            raise ValueError(f"Unknown QuotaServe ablation: {ablation}")
-        self.ablation = ablation
-        self._active_only = ablation in ("active_only", "no_retired_active_only")
-        self._prioritize_retired = ablation not in (
-            "no_retired",
-            "no_retired_active_only",
-            "no_retired_no_reuse",
-        )
-        self._guard_reuse = ablation not in ("no_reuse", "no_retired_no_reuse")
+        self._active_only = active_only
+        self._guard_reuse = reuse_guard
         try:
             apps = json.loads(os.getenv("QUOTASERVE_APPS", ""))
         except (ValueError, TypeError) as exc:
@@ -69,26 +114,17 @@ class QuotaServeAdapter:
             raise ValueError("QUOTASERVE_APPS requires distinct nonempty app IDs")
         self.apps = tuple(apps)
         self.capacity = sum(not block.is_null for block in blocks)
-        self.session_idle_ttl = float(os.getenv("QUOTASERVE_SESSION_IDLE_TTL_S", "60"))
-        if not math.isfinite(self.session_idle_ttl) or self.session_idle_ttl <= 0:
-            raise ValueError(
-                "QUOTASERVE_SESSION_IDLE_TTL_S must be finite and positive"
-            )
+        self._tuning = _QuotaServeTuning.from_env()
         self._active_sessions: Counter[tuple[str, str]] = Counter()
         self._waiting_sessions: OrderedDict[tuple[str, str], float] = OrderedDict()
         self.session_counts: Counter[str] = Counter()
         self._session_demands: dict[tuple[str, str], int] = {}
         self._prompt_demands: dict[tuple[str, str], int] = {}
-        self._blocks = blocks
-        self._session_blocks: dict[tuple[str, str], set[tuple[int, bytes]]] = {}
-        self._session_block_refs: Counter[tuple[int, bytes]] = Counter()
-        self._expired_free: OrderedDict[int, KVCacheBlock] = OrderedDict()
         self.mean_gap: dict[str, float] = {}
         self.gap_variance: dict[str, float] = {}
         self.mean_demand: dict[str, float] = {}
         self.quotas: dict[str, int] = {}
         self._refresh_quotas()
-        self.free_block_queue = free_block_queue
         self.resident: Counter[str | None] = Counter()
         self._owners: dict[int, str | None] = {}
         self._free_uncached: OrderedDict[int, KVCacheBlock] = OrderedDict(
@@ -98,6 +134,14 @@ class QuotaServeAdapter:
         self._free_order: dict[int, int] = {}
         self._freed_at: dict[int, float] = {}
         self._order = 0
+
+    def get_settings(self) -> dict[str, Any]:
+        return {
+            "apps": list(self.apps),
+            "idle_demand": not self._active_only,
+            "reuse_guard": self._guard_reuse,
+            **asdict(self._tuning),
+        }
 
     def on_request_start(
         self, app: str | None, session: str | None, prompt_blocks: int = 0
@@ -110,10 +154,11 @@ class QuotaServeAdapter:
         if key in self._waiting_sessions:
             gap = time.monotonic() - self._waiting_sessions[key]
             previous = self.mean_gap.get(app, gap)
-            self.gap_variance[app] = 0.8 * (
-                self.gap_variance.get(app, 0.0) + 0.2 * (gap - previous) ** 2
+            alpha = self._tuning.ewma_alpha
+            self.gap_variance[app] = (1 - alpha) * (
+                self.gap_variance.get(app, 0.0) + alpha * (gap - previous) ** 2
             )
-            self.mean_gap[app] = 0.8 * previous + 0.2 * gap
+            self.mean_gap[app] = (1 - alpha) * previous + alpha * gap
         self._expire_sessions()
         if key not in self._active_sessions and key not in self._waiting_sessions:
             self.session_counts[app] += 1
@@ -142,71 +187,29 @@ class QuotaServeAdapter:
 
     def _session_timeout(self, app: str) -> float:
         if app not in self.mean_gap:
-            return self.session_idle_ttl
-        return max(5.0, 3.0 * self.mean_gap[app])
+            return self._tuning.session_idle_prior_s
+        return max(
+            self._tuning.min_idle_timeout_s,
+            self._tuning.idle_timeout_gap_multiplier * self.mean_gap[app],
+        )
 
     def _expire_sessions(self) -> None:
         now = time.monotonic()
-        changed = False
         # ponytail: scan waiting sessions; use per-app queues for larger populations.
         for key, completed in tuple(self._waiting_sessions.items()):
             if completed + self._session_timeout(key[0]) > now:
                 continue
             del self._waiting_sessions[key]
             self._session_demands.pop(key, None)
-            for token in self._session_blocks.pop(key, ()):
-                self._session_block_refs[token] -= 1
-                if self._session_block_refs[token]:
-                    continue
-                del self._session_block_refs[token]
-                block = self._blocks[token[0]]
-                if block.block_hash == token[1] and block.block_id in self._free_order:
-                    self._expired_free[block.block_id] = block
-                    changed = True
             self.session_counts[key[0]] -= 1
             if not self.session_counts[key[0]]:
                 del self.session_counts[key[0]]
-        if changed:
-            self._sort_retired_blocks()
-
-    def _sort_retired_blocks(self) -> None:
-        # Expired sessions and superseded contexts share one LRU reclaim queue.
-        self._expired_free = OrderedDict(
-            sorted(
-                self._expired_free.items(),
-                key=lambda item: self._free_order[item[0]],
-            )
-        )
-
-    def _remember_session_blocks(
-        self, key: tuple[str, str], blocks: list[KVCacheBlock]
-    ) -> None:
-        previous = self._session_blocks.get(key, set())
-        current = {(b.block_id, h) for b in blocks if (h := b.block_hash) is not None}
-        changed = False
-        for token in previous - current:
-            self._session_block_refs[token] -= 1
-            if not self._session_block_refs[token]:
-                del self._session_block_refs[token]
-                block = self._blocks[token[0]]
-                if block.block_hash == token[1] and block.block_id in self._free_order:
-                    self._expired_free[block.block_id] = block
-                    changed = True
-        # Only the request that has just completed is used here. Older branches
-        # absent from this context no longer receive this session's protection.
-        for token in current - previous:
-            self._session_block_refs[token] += 1
-            self._expired_free.pop(token[0], None)
-        self._session_blocks[key] = current
-        if changed:
-            self._sort_retired_blocks()
 
     def observe_demand(
         self,
         app: str | None,
         num_blocks: int,
         session: str | None = None,
-        blocks: list[KVCacheBlock] | None = None,
     ) -> None:
         """Observe a normally completed request's physical KV footprint.
 
@@ -217,13 +220,12 @@ class QuotaServeAdapter:
             return
         assert app is not None
         previous = self.mean_demand.get(app, float(num_blocks))
-        self.mean_demand[app] = 0.8 * previous + 0.2 * num_blocks
+        alpha = self._tuning.ewma_alpha
+        self.mean_demand[app] = (1 - alpha) * previous + alpha * num_blocks
         if session:
             key = (app, session)
             if key in self._active_sessions or key in self._waiting_sessions:
                 self._session_demands[key] = num_blocks
-                if blocks is not None:
-                    self._remember_session_blocks(key, blocks)
         self._refresh_quotas()
 
     def _refresh_quotas(self) -> None:
@@ -324,14 +326,11 @@ class QuotaServeAdapter:
             self._release(block)
         # An externally invalidated pinned block still consumes physical memory.
 
-    def on_reset(self) -> None:
+    def on_reset(self, free_blocks: Iterable[KVCacheBlock]) -> None:
         # A cache reset may leave queued requests registered in the scheduler.
         self._waiting_sessions.clear()
         self.session_counts = Counter(app for app, _ in self._active_sessions)
         self._session_demands.clear()
-        self._session_blocks.clear()
-        self._session_block_refs.clear()
-        self._expired_free.clear()
         self.mean_gap.clear()
         self.gap_variance.clear()
         self.mean_demand.clear()
@@ -343,12 +342,10 @@ class QuotaServeAdapter:
         self._freed_at.clear()
         self._order = 0
         self._free_uncached = OrderedDict(
-            (block.block_id, block)
-            for block in self.free_block_queue.get_all_free_blocks()
+            (block.block_id, block) for block in free_blocks
         )
 
     def _forget_free(self, block: KVCacheBlock) -> None:
-        self._expired_free.pop(block.block_id, None)
         self._free_uncached.pop(block.block_id, None)
         owner_blocks = self._free_cached.get(block.owner)
         if owner_blocks is not None:
@@ -358,15 +355,12 @@ class QuotaServeAdapter:
         self._free_order.pop(block.block_id, None)
         self._freed_at.pop(block.block_id, None)
 
-    def take_free_block(
-        self, application_id: str | None = None
+    def select_free_block(
+        self, application_id: str | None, oldest_free_block: KVCacheBlock
     ) -> tuple[KVCacheBlock, str | None]:
         if self._free_uncached:
             block = next(iter(self._free_uncached.values()))
             reason = None
-        elif self._expired_free and self._prioritize_retired:
-            block = next(iter(self._expired_free.values()))
-            reason = "quotaserve_retired"
         else:
             # Reclaim the oldest borrowed block. Include the incoming allocation
             # so an app at quota can replace its own blocks without stealing.
@@ -394,21 +388,20 @@ class QuotaServeAdapter:
                     # margin, not a statistical coverage guarantee.
                     gap = min(
                         self._session_timeout(owner),
-                        gap + 2.0 * math.sqrt(self.gap_variance.get(owner, 0.0)),
+                        gap
+                        + self._tuning.reuse_guard_stddev_multiplier
+                        * math.sqrt(self.gap_variance.get(owner, 0.0)),
                     )
                 if (
                     self._guard_reuse
                     and time.monotonic() - self._freed_at[head_id] < gap
                 ):
-                    block = self.free_block_queue.fake_free_list_head.next_free_block
-                    assert block is not None
+                    block = oldest_free_block
                     reason = "quotaserve_reuse"
             else:
                 # Excess owners can have all their blocks pinned. Preserve progress
                 # and expose this exception rather than claiming strict isolation.
-                block = self.free_block_queue.fake_free_list_head.next_free_block
+                block = oldest_free_block
                 reason = "quotaserve_pressure"
-                assert block is not None
         self._forget_free(block)
-        self.free_block_queue.remove(block)
         return block, reason

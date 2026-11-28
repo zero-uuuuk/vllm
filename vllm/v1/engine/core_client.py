@@ -224,6 +224,9 @@ class EngineCoreClient(ABC):
     async def reset_mm_cache_async(self) -> None:
         raise NotImplementedError
 
+    async def get_eviction_policy_config_async(self) -> dict[str, Any]:
+        raise NotImplementedError
+
     async def reset_prefix_cache_async(
         self, reset_running_requests: bool = False, reset_connector: bool = False
     ) -> bool:
@@ -1082,6 +1085,18 @@ class AsyncMPClient(MPClient):
 
     async def reset_mm_cache_async(self) -> None:
         await self.call_utility_async("reset_mm_cache")
+
+    async def get_eviction_policy_config_async(self) -> dict[str, Any]:
+        configs = await asyncio.gather(
+            *(
+                self._call_utility_async("get_eviction_policy_config", engine=engine)
+                for engine in self.core_engines
+            )
+        )
+        first = configs[0]
+        if any(config != first for config in configs[1:]):
+            raise RuntimeError("Engine ranks report different KV cache policy settings")
+        return first
 
     async def reset_prefix_cache_async(
         self, reset_running_requests: bool = False, reset_connector: bool = False

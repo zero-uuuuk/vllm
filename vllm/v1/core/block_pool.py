@@ -181,8 +181,8 @@ class BlockPool:
         self.null_block.is_null = True
 
         # 풀 생성 시 정책을 한 번 선택한다. 기본 LRU에는 별도 어댑터가 없다.
-        self.eviction_policy = create_block_eviction_policy(
-            self.blocks, self.free_block_queue, enable_caching
+        self._eviction_policy_name, self.eviction_policy = create_block_eviction_policy(
+            self.blocks, enable_caching
         )
         # 마지막 stats 수집 이후 실제로 재할당된 cached block의 선택 경로.
         self._eviction_counts: defaultdict[str, int] = defaultdict(int)
@@ -356,11 +356,14 @@ class BlockPool:
             # Account each allocation before selecting the next victim in a batch.
             ret = []
             for _ in range(num_blocks):
-                block, reason = policy.take_free_block(application_id)
+                oldest = self.free_block_queue.fake_free_list_head.next_free_block
+                assert oldest is not None
+                block, reason = policy.select_free_block(application_id, oldest)
+                assert block.ref_cnt == 0 and not block.is_null
+                self.free_block_queue.remove(block)
                 if self._maybe_evict_cached_block(block):
                     assert reason is not None
                     self._eviction_counts[reason] += 1
-                assert block.ref_cnt == 0
                 block.ref_cnt += 1
                 policy.on_allocate(block, application_id)
                 if self.metrics_collector:
@@ -389,6 +392,25 @@ class BlockPool:
                 if self.metrics_collector:
                     self.metrics_collector.on_block_allocated(block)
         return ret
+
+    def reserve_uncached_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
+        """Reserve the first blocks during pool setup for static KV storage."""
+        blocks = self.free_block_queue.popleft_n(num_blocks)
+        if self.eviction_policy is not None:
+            for block in blocks:
+                self.eviction_policy.on_touch(block)
+        return blocks
+
+    def get_eviction_policy_config(self) -> dict[str, Any]:
+        """Return the cache policy and settings selected by this pool."""
+        policy = self.eviction_policy
+        return {
+            "policy": self._eviction_policy_name,
+            "prefix_caching": self.enable_caching,
+            "num_gpu_blocks": self.num_gpu_blocks,
+            "hash_block_size": self.hash_block_size,
+            "settings": policy.get_settings() if policy is not None else {},
+        }
 
     def take_eviction_counts(self) -> dict[str, int]:
         """Return and clear cached-block eviction counts since the last read."""
@@ -526,7 +548,7 @@ class BlockPool:
 
         if self.eviction_policy is not None:
             # 정책의 앱별 목록도 현재 free queue 상태로 다시 맞춘다.
-            self.eviction_policy.on_reset()
+            self.eviction_policy.on_reset(self.free_block_queue.get_all_free_blocks())
 
         if self.metrics_collector:
             self.metrics_collector.reset()

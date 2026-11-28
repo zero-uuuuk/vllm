@@ -45,6 +45,7 @@ from vllm.v1.core.sched.output import (
     NewRequestData,
     SchedulerOutput,
 )
+from vllm.v1.core.sched.request_observation import RequestObservation
 from vllm.v1.core.sched.request_queue import (
     RequestQueue,
     SchedulingPolicy,
@@ -52,7 +53,7 @@ from vllm.v1.core.sched.request_queue import (
 )
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
-from vllm.v1.kv_cache_interface import AttentionSpec, FullAttentionSpec, KVCacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.metrics.perf import ModelMetrics, PerfStats
 from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
@@ -237,6 +238,9 @@ class Scheduler(SchedulerInterface):
             pcp_world_size=self.pcp_world_size,
             hash_block_size=hash_block_size,
             metrics_collector=self.kv_metrics_collector,
+        )
+        self.request_observation = RequestObservation(
+            self.kv_cache_manager, self.dcp_world_size * self.pcp_world_size
         )
         # Bind GPU block pool to the KV connector. This must happen after
         # kv_cache_manager is constructed so block_pool is available.
@@ -859,12 +863,10 @@ class Scheduler(SchedulerInterface):
             if step_skipped_waiting:
                 self.skipped_waiting.prepend_requests(step_skipped_waiting)
 
-        # UniCache observes first-admitted requests after the batch's allocations,
-        # matching the upstream scheduler rather than counting waiting lookups.
-        policy = self.kv_cache_manager.block_pool.eviction_policy
-        if policy is not None:
-            for request in scheduled_new_reqs + scheduled_resumed_reqs:
-                policy.on_request_scheduled(request, request.num_computed_tokens)
+        # Observations from this batch must not affect its allocation decisions.
+        self.request_observation.on_batch_admitted(
+            scheduled_new_reqs, scheduled_resumed_reqs
+        )
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
@@ -1765,21 +1767,7 @@ class Scheduler(SchedulerInterface):
                 request.streaming_queue = deque()
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
-            policy = self.kv_cache_manager.block_pool.eviction_policy
-            if policy and policy.tracks_sessions:
-                specs = [g.kv_cache_spec for g in self.kv_cache_config.kv_cache_groups]
-                prompt_blocks = 0
-                if all(isinstance(spec, FullAttentionSpec) for spec in specs):
-                    context_parallel = (
-                        self.parallel_config.decode_context_parallel_size
-                        * self.parallel_config.prefill_context_parallel_size
-                    )
-                    for spec in specs:
-                        size = spec.block_size * context_parallel
-                        prompt_blocks += (request.num_prompt_tokens + size - 1) // size
-                policy.on_request_start(
-                    request.application_id, request.cache_session_id, prompt_blocks
-                )
+            self.request_observation.on_request_queued(request)
             if self.log_stats:
                 request.record_event(EngineCoreEventType.QUEUED)
 
@@ -1851,28 +1839,8 @@ class Scheduler(SchedulerInterface):
     ) -> dict[str, Any] | None:
         assert request.is_finished()
 
-        policy = self.kv_cache_manager.block_pool.eviction_policy
-        if policy and not policy.tracks_sessions:
-            policy = None
-        if policy:
-            policy.on_request_finish(request.application_id, request.cache_session_id)
-        if (
-            request.status
-            in (
-                RequestStatus.FINISHED_STOPPED,
-                RequestStatus.FINISHED_LENGTH_CAPPED,
-                RequestStatus.FINISHED_REPETITION,
-            )
-            and policy
-        ):
-            # Count physical KV blocks, including hits and partial pinned blocks,
-            # before releasing the completed request. No rate/time decay.
-            groups = self.kv_cache_manager.get_blocks(request.request_id).blocks
-            blocks = [b for group in groups for b in group if not b.is_null]
-            footprint = len({b.block_id for b in blocks})
-            policy.observe_demand(
-                request.application_id, footprint, request.cache_session_id, blocks
-            )
+        # Observe the footprint before the connector can release the KV blocks.
+        self.request_observation.on_request_finished(request)
 
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
         self.encoder_cache_manager.free(request)
@@ -1913,6 +1881,9 @@ class Scheduler(SchedulerInterface):
 
     def has_finished_requests(self) -> bool:
         return len(self.finished_req_ids) > 0
+
+    def get_eviction_policy_config(self) -> dict[str, Any]:
+        return self.kv_cache_manager.block_pool.get_eviction_policy_config()
 
     def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False

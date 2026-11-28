@@ -23,6 +23,7 @@ pytestmark = pytest.mark.skip_global_cleanup
 @pytest.fixture(autouse=True)
 def registered_apps(monkeypatch):
     monkeypatch.setenv("QUOTASERVE_APPS", '["chat", "agent"]')
+    monkeypatch.delenv("QUOTASERVE_CONFIG", raising=False)
 
 
 def _cache(pool: BlockPool, block: KVCacheBlock, owner: str) -> None:
@@ -134,20 +135,118 @@ def test_eviction_count_accepts_another_policy(monkeypatch) -> None:
     pool.free_blocks([block])
 
     policy = Mock()
-    policy.take_free_block.side_effect = lambda app: (
-        pool.free_block_queue.popleft(),
-        "fifo",
-    )
+    policy.select_free_block.return_value = (block, "fifo")
     pool.eviction_policy = policy
 
     assert pool.get_new_blocks(1) == [block]
+    assert pool.get_num_free_blocks() == 0
     assert pool.take_eviction_counts() == {"fifo": 1}
+
+
+@pytest.mark.parametrize("policy", ["lru", "lfu", "fifo", "unicache", "quotaserve"])
+def test_static_reservation_excludes_blocks_from_allocation(monkeypatch, policy):
+    monkeypatch.setenv("EVICTION_POLICY", policy)
+    pool = BlockPool(num_gpu_blocks=5, enable_caching=True, hash_block_size=16)
+
+    reserved = pool.reserve_uncached_blocks(2)
+    assert reserved == pool.blocks[1:3]
+    assert pool.get_new_blocks(2, "chat") == pool.blocks[3:5]
+    assert pool.get_num_free_blocks() == 0
 
 
 def test_unknown_policy_fails_before_experiment(monkeypatch) -> None:
     monkeypatch.setenv("EVICTION_POLICY", "invalid")
     with pytest.raises(ValueError, match="Unknown EVICTION_POLICY"):
         BlockPool(num_gpu_blocks=2, enable_caching=True, hash_block_size=16)
+
+
+def test_policy_config_reports_resolved_values(monkeypatch) -> None:
+    monkeypatch.setenv("EVICTION_POLICY", "quotaserve_no_reuse")
+    monkeypatch.setenv("QUOTASERVE_SESSION_IDLE_TTL_S", "37.5")
+    pool = BlockPool(num_gpu_blocks=5, enable_caching=True, hash_block_size=16)
+    monkeypatch.setenv("EVICTION_POLICY", "lru")
+    monkeypatch.setenv("QUOTASERVE_SESSION_IDLE_TTL_S", "60")
+
+    config = pool.get_eviction_policy_config()
+
+    assert config["policy"] == "quotaserve_no_reuse"
+    assert config["prefix_caching"] is True
+    assert config["num_gpu_blocks"] == 5
+    assert config["settings"]["session_idle_prior_s"] == 37.5
+    assert config["settings"]["apps"] == ["chat", "agent"]
+    assert config["settings"]["idle_demand"] is True
+    assert config["settings"]["reuse_guard"] is False
+
+
+def test_policy_config_overrides_runtime_tuning(monkeypatch) -> None:
+    import vllm.v1.core.quota_serve as quota_module
+
+    clock = [0.0]
+    monkeypatch.setattr(
+        quota_module, "time", SimpleNamespace(monotonic=lambda: clock[0])
+    )
+    monkeypatch.setenv("EVICTION_POLICY", "quotaserve")
+    monkeypatch.setenv("QUOTASERVE_SESSION_IDLE_TTL_S", "1")
+    monkeypatch.setenv(
+        "QUOTASERVE_CONFIG",
+        '{"session_idle_prior_s": 30, "min_idle_timeout_s": 6, '
+        '"idle_timeout_gap_multiplier": 4, "reuse_guard_stddev_multiplier": 0, '
+        '"ewma_alpha": 0.5}',
+    )
+    pool = BlockPool(num_gpu_blocks=101, enable_caching=True, hash_block_size=16)
+    policy = _adapter(pool)
+    assert pool.get_eviction_policy_config()["settings"] == {
+        "apps": ["chat", "agent"],
+        "idle_demand": True,
+        "reuse_guard": True,
+        "session_idle_prior_s": 30.0,
+        "min_idle_timeout_s": 6.0,
+        "idle_timeout_gap_multiplier": 4.0,
+        "reuse_guard_stddev_multiplier": 0.0,
+        "ewma_alpha": 0.5,
+    }
+    policy.observe_demand("chat", 10)
+    policy.observe_demand("chat", 30)
+    assert policy.quotas["chat"] == 20
+
+    for app in ("chat", "agent"):
+        policy.on_request_start(app, "s")
+        policy.on_request_finish(app, "s")
+    for app, gap in (("agent", 1), ("chat", 2)):
+        clock[0] = gap
+        policy.on_request_start(app, "s")
+        policy.on_request_finish(app, "s")
+    clock[0] = 6
+    policy.on_request_start("chat", "queued")
+    assert policy.session_counts == {"chat": 2, "agent": 1}
+    clock[0] = 7
+    policy.observe_demand("chat", 20)
+    assert policy.session_counts == {"chat": 2}
+    clock[0] = 10
+    policy.observe_demand("chat", 20)
+    assert policy.session_counts == {"chat": 1}
+
+
+@pytest.mark.parametrize(
+    "raw,field",
+    [
+        ("{", "JSON object"),
+        ("[]", "JSON object"),
+        ('{"unknown": 1}', "unknown"),
+        ('{"ewma_alpha": true}', "ewma_alpha"),
+        ('{"ewma_alpha": 0}', "ewma_alpha"),
+        ('{"min_idle_timeout_s": "5"}', "min_idle_timeout_s"),
+        ('{"session_idle_prior_s": 0}', "session_idle_prior_s"),
+        ('{"idle_timeout_gap_multiplier": 1e309}', "idle_timeout_gap_multiplier"),
+        ('{"reuse_guard_stddev_multiplier": -1}', "reuse_guard_stddev_multiplier"),
+        ('{"min_idle_timeout_s": ' + "1" + "0" * 399 + "}", "min_idle_timeout_s"),
+    ],
+)
+def test_policy_config_rejects_invalid_overrides(monkeypatch, raw, field) -> None:
+    monkeypatch.setenv("EVICTION_POLICY", "quotaserve")
+    monkeypatch.setenv("QUOTASERVE_CONFIG", raw)
+    with pytest.raises(ValueError, match=field):
+        BlockPool(num_gpu_blocks=5, enable_caching=True, hash_block_size=16)
 
 
 def test_quotaserve_requires_prefix_caching(monkeypatch) -> None:
@@ -203,8 +302,6 @@ def test_pinned_excess_reports_pressure_fallback(monkeypatch) -> None:
     [
         ("quotaserve", False),
         ("quotaserve_no_reuse", True),
-        ("quotaserve_no_retired", False),
-        ("quotaserve_no_retired_no_reuse", True),
     ],
 )
 def test_quota_reclaim_respects_observed_return_interval(
@@ -534,17 +631,14 @@ def test_return_gap_variance_is_observed_and_reset(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "policy_name,no_retired",
+    "policy_name",
     [
-        ("quotaserve", False),
-        ("quotaserve_no_retired", True),
-        ("quotaserve_no_retired_active_only", True),
-        ("quotaserve_no_retired_no_reuse", True),
+        "quotaserve",
+        "quotaserve_active_only",
+        "quotaserve_no_reuse",
     ],
 )
-def test_expired_session_cache_is_reclaimed_before_live_prefix(
-    monkeypatch, policy_name, no_retired
-):
+def test_expired_session_cache_has_no_eviction_priority(monkeypatch, policy_name):
     import vllm.v1.core.quota_serve as quota_module
 
     clock = [0.0]
@@ -560,22 +654,16 @@ def test_expired_session_cache_is_reclaimed_before_live_prefix(
         blocks = pool.get_new_blocks(2, app)
         for block in blocks:
             _cache(pool, block, app)
-        policy.observe_demand(app, 2, "a", blocks)
+        policy.observe_demand(app, 2, "a")
         policy.on_request_finish(app, "a")
         pool.free_blocks(reversed(blocks))
         saved[app] = blocks
     policy.mean_gap["agent"] = 1
     clock[0] = 6
     policy._refresh_quotas()
-    if no_retired:
-        assert pool.get_new_blocks(1, "chat") == saved["chat"][-1:]
-        assert pool.take_eviction_counts() == {"quotaserve": 1}
-        assert ("agent", "a") not in policy._waiting_sessions
-        assert policy._expired_free
-        return
-    assert pool.get_new_blocks(1, "chat") == saved["agent"][-1:]
-    assert all(b.block_hash is not None for b in saved["chat"])
-    assert pool.take_eviction_counts() == {"quotaserve_retired": 1}
+    assert pool.get_new_blocks(1, "chat") == saved["chat"][-1:]
+    assert pool.take_eviction_counts() == {"quotaserve": 1}
+    assert policy.session_counts == {"chat": 1}
 
 
 @pytest.mark.parametrize(
@@ -583,8 +671,6 @@ def test_expired_session_cache_is_reclaimed_before_live_prefix(
     [
         ("quotaserve", False),
         ("quotaserve_active_only", True),
-        ("quotaserve_no_retired", False),
-        ("quotaserve_no_retired_active_only", True),
     ],
 )
 def test_active_only_ablation_keeps_session_lifecycle(
@@ -612,112 +698,6 @@ def test_active_only_ablation_keeps_session_lifecycle(
     assert policy.mean_gap["chat"] == 20
     assert len(policy._waiting_sessions) == 2
     assert policy.quotas == {"chat": 10 if active_only else 30, "agent": 20}
-
-
-@pytest.mark.parametrize("shared_tail", [False, True])
-def test_completed_context_retires_only_unshared_previous_branches(
-    monkeypatch, shared_tail
-):
-    monkeypatch.setenv("EVICTION_POLICY", "quotaserve")
-    pool = BlockPool(num_gpu_blocks=5, enable_caching=True, hash_block_size=16)
-    policy = _adapter(pool)
-    policy.on_request_start("chat", "s")
-    prefix, old_tail = pool.get_new_blocks(2, "chat")
-    for block in (prefix, old_tail):
-        _cache(pool, block, "chat")
-    policy.observe_demand("chat", 2, "s", [prefix, old_tail])
-    policy.on_request_finish("chat", "s")
-    if shared_tail:
-        policy.on_request_start("chat", "other")
-        policy.observe_demand("chat", 2, "other", [prefix, old_tail])
-    pool.free_blocks([old_tail, prefix])
-
-    policy.on_request_start("chat", "s")
-    pool.touch([prefix])
-    new_tail = pool.get_new_blocks(2, "chat")
-    for block in new_tail:
-        _cache(pool, block, "chat")
-    current = [prefix, *new_tail]
-    policy.observe_demand("chat", 3, "s", current)
-    policy.on_request_finish("chat", "s")
-    pool.free_blocks(reversed(current))
-    assert (old_tail.block_id in policy._expired_free) is (not shared_tail)
-    if not shared_tail:
-        assert pool.get_new_blocks(1, "agent") == [old_tail]
-        assert pool.take_eviction_counts() == {"quotaserve_retired": 1}
-        assert prefix.block_hash is not None
-
-
-@pytest.mark.parametrize("pinned_at_expiry", [False, True])
-def test_expiry_preserves_blocks_shared_with_a_live_session(
-    monkeypatch, pinned_at_expiry
-):
-    import vllm.v1.core.quota_serve as quota_module
-
-    clock = [0.0]
-    monkeypatch.setattr(
-        quota_module, "time", SimpleNamespace(monotonic=lambda: clock[0])
-    )
-    monkeypatch.setenv("EVICTION_POLICY", "quotaserve")
-    monkeypatch.setenv("QUOTASERVE_SESSION_IDLE_TTL_S", "60")
-    pool = BlockPool(num_gpu_blocks=2, enable_caching=True, hash_block_size=16)
-    policy = _adapter(pool)
-    block = pool.get_new_blocks(1, "chat")[0]
-    _cache(pool, block, "chat")
-    for session, at in (("a", 0), ("b", 10)):
-        clock[0] = at
-        if at:
-            pool.touch([block])
-        policy.on_request_start("chat", session)
-        policy.observe_demand("chat", 1, session, [block])
-        policy.on_request_finish("chat", session)
-        pool.free_blocks([block])
-    clock[0] = 61
-    policy._refresh_quotas()
-    assert not policy._expired_free
-    if pinned_at_expiry:
-        pool.touch([block])
-    clock[0] = 71
-    policy._refresh_quotas()
-    if pinned_at_expiry:
-        assert not policy._expired_free
-    else:
-        assert list(policy._expired_free.values()) == [block]
-        pool.touch([block])
-    assert not policy._expired_free
-    pool.free_blocks([block])
-    assert not policy._expired_free  # A new use refreshes recency.
-
-
-def test_expiry_ignores_recycled_physical_block(monkeypatch):
-    import vllm.v1.core.quota_serve as quota_module
-
-    clock = [0.0]
-    monkeypatch.setattr(
-        quota_module, "time", SimpleNamespace(monotonic=lambda: clock[0])
-    )
-    monkeypatch.setenv("EVICTION_POLICY", "quotaserve")
-    monkeypatch.setenv("QUOTASERVE_SESSION_IDLE_TTL_S", "60")
-    pool = BlockPool(num_gpu_blocks=2, enable_caching=True, hash_block_size=16)
-    policy = _adapter(pool)
-    policy.on_request_start("chat", "old")
-    block = pool.get_new_blocks(1, "chat")[0]
-    _cache(pool, block, "chat")
-    policy.observe_demand("chat", 1, "old", [block])
-    policy.on_request_finish("chat", "old")
-    pool.free_blocks([block])
-    pool.evict_blocks({block.block_id})
-    assert pool.get_new_blocks(1, "agent") == [block]
-    key = make_block_hash_with_group_id(BlockHash(b"different-prefix"), 0)
-    block.block_hash = key
-    block.owner = "agent"
-    policy.on_cached(block, Mock(application_id="agent"))
-    pool.cached_block_hash_to_block.insert(key, block)
-    pool.free_blocks([block])
-    clock[0] = 61
-    policy._refresh_quotas()
-    assert not policy._expired_free
-    assert block.block_hash == key
 
 
 @pytest.mark.parametrize("session", ["session-a", "", 3, None])
